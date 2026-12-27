@@ -1,0 +1,11 @@
+{
+  "name": "makefun-predicted-perps",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bind": "node --check node/bind.mjs && node node/bind.mjs",
+    "bot": "node --check node/bot.mjs && node node/bot.mjs",
+    "check": "node --check node/bot.mjs && node --check node/bind.mjs"
+  }
+}
