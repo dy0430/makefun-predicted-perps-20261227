@@ -84,7 +84,9 @@ export function toLowerBase32(bytes) {
 async function fetchJson(url, init = {}) {
   const res = await fetch(url, {
     ...init,
-    headers: { accept: 'application/json', 'content-type': 'application/json' },
+    // Merge caller headers (Authorization!) instead of overwriting them:
+    // overwriting dropped the Bearer key and every account call 401'd.
+    headers: { accept: 'application/json', 'content-type': 'application/json', ...(init.headers ?? {}) },
     signal: AbortSignal.timeout(30000),
   });
   if (!res.ok) {
