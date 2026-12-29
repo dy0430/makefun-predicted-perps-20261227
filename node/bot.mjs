@@ -82,44 +82,86 @@ export function toLowerBase32(bytes) {
 // ── fetchJson ──────────────────────────────────────────────────────────────
 // Defines the missing fetchJson: fetch with json headers, throw on !ok with first 400 chars body.
 async function fetchJson(url, init = {}) {
-  const res = await fetch(url, {
-    ...init,
-    // Merge caller headers (Authorization!) instead of overwriting them:
-    // overwriting dropped the Bearer key and every account call 401'd.
-    headers: { accept: 'application/json', 'content-type': 'application/json', ...(init.headers ?? {}) },
-    signal: AbortSignal.timeout(30000),
-  });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`HTTP ${res.status} ${url}: ${body.slice(0, 400)}`);
+  // Retry network-level failures (UND_ERR_SOCKET / terminated via the local
+  // proxy, seen 2026-12-30); HTTP errors are not retried. Body passes
+  // through via ...init. Note: 'connection: close' made socket failures
+  // worse on this route, so it is deliberately not set.
+  let lastErr;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const res = await fetch(url, {
+        ...init,
+        // Merge caller headers (Authorization!) instead of overwriting them:
+        // overwriting dropped the Bearer key and every account call 401'd.
+        headers: { accept: 'application/json', 'content-type': 'application/json', ...(init.headers ?? {}) },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) {
+        const body = await res.text();
+        throw new Error(`HTTP ${res.status} ${url}: ${body.slice(0, 400)}`);
+      }
+      return res.json();
+    } catch (err) {
+      if (/^HTTP \d+/.test(err.message)) throw err;
+      lastErr = err;
+      await new Promise(r => setTimeout(r, 500 * (attempt + 1)));
+    }
   }
-  return res.json();
+  throw lastErr;
 }
 
-// ── loadState ──────────────────────────────────────────────────────────────
-// Persists only {seq, day, dayStartEquity, ordersToday, lastOrderAt, haltedForDay}
-// state.history is NOT serialized - it's in-memory only, rebuilt on startup
+// ── loadState / saveState ──────────────────────────────────────────────────
+// Persists {seq, day, dayStartEquity, ordersToday, lastOrderAt, haltedForDay,
+// history}. Price history IS persisted (2026-12-30 fix): the 14-minute runner
+// window is often SIGTERM'd at 9-11 minutes, before 12 in-memory prices
+// accumulate, so warmup never finished and whole rounds produced nothing.
+// Persisting history lets the next round reuse prices already collected.
+// Entries older than HISTORY_MAX_AGE_MS are dropped on load and on append,
+// so a stale gap cannot feed the SMA signal.
+
+const HISTORY_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours
+const HISTORY_CAP = 64;
+
+function pruneHistory(hist, now) {
+  if (!Array.isArray(hist)) return [];
+  return hist
+    .filter(h => h && Number.isFinite(h.price) && h.price > 0
+      && Number.isFinite(h.ts) && now - h.ts <= HISTORY_MAX_AGE_MS)
+    .slice(-HISTORY_CAP);
+}
 
 async function loadState(path) {
   try {
     const data = await readFile(path, 'utf8');
     const obj = JSON.parse(data);
-    // Strip history if present (it's in-memory only, not persisted)
-    const { history, ...rest } = obj;
-    return rest;
+    const now = Date.now();
+    const history = new Map();
+    if (obj.history && typeof obj.history === 'object') {
+      for (const [symbol, hist] of Object.entries(obj.history)) {
+        const pruned = pruneHistory(hist, now);
+        if (pruned.length > 0) history.set(symbol, pruned);
+      }
+    }
+    const { history: _raw, ...rest } = obj;
+    return { ...rest, history };
   } catch {
     // tolerating missing / corrupt file
-    return { seq: 0, day: '', dayStartEquity: 0, ordersToday: 0, lastOrderAt: 0, haltedForDay: false };
+    return { seq: 0, day: '', dayStartEquity: 0, ordersToday: 0, lastOrderAt: 0, haltedForDay: false, history: new Map() };
   }
 }
 
-// ── saveState ──────────────────────────────────────────────────────────────
-// saveState persists only the essential fields; omit history (in-memory only)
 async function saveState(path, state) {
-  // Persist only the essential fields; omit history (in-memory only)
   const { history, ...essentialState } = state;
+  const now = Date.now();
+  const serializedHistory = {};
+  if (history instanceof Map) {
+    for (const [symbol, hist] of history) {
+      const pruned = pruneHistory(hist, now);
+      if (pruned.length > 0) serializedHistory[symbol] = pruned;
+    }
+  }
   const tmpPath = path + '.tmp';
-  await writeFile(tmpPath, JSON.stringify(essentialState, null, 2), 'utf8');
+  await writeFile(tmpPath, JSON.stringify({ ...essentialState, history: serializedHistory }, null, 2), 'utf8');
   await rename(tmpPath, path, { force: true });
 }
 
@@ -192,9 +234,13 @@ async function main() {
     ordersToday: state.ordersToday ?? 0,
     lastOrderAt: state.lastOrderAt ?? 0,
     haltedForDay: state.haltedForDay ?? false,
-    // per-symbol rolling price histories (in-memory caps, will be fresh each restart)
-    history: new Map(),
+    // per-symbol rolling price histories, restored from disk so an
+    // interrupted round's warmup prices are not wasted
+    history: state.history instanceof Map ? state.history : new Map(),
   };
+  for (const [symbol, hist] of state.history) {
+    console.log(`[${nowIso()}] restored price history ${symbol}: ${hist.length} prices`);
+  }
 
   // ── Build config object for pollCycle ─────────────────────────────
   const cfg = {
@@ -326,15 +372,12 @@ async function pollCycle(cfg) {
       continue;
     }
 
-    // Rolling price history: cap 64, discard if stale > 4 poll intervals
-    let hist = state.history.get(symbol) || [];
-    const lastTs = hist.length > 0 ? hist[hist.length - 1]?.ts ?? 0 : 0;
-    if (hist.length > 0 && now - lastTs > 4 * pollSec * 1000) {
-      // history stale — reset
-      hist = [];
-    }
+    // Rolling price history: cap 64, discard entries older than
+    // HISTORY_MAX_AGE_MS (6h). The old ">4 poll intervals" reset defeated
+    // cross-round reuse: rounds are 30 minutes apart.
+    let hist = pruneHistory(state.history.get(symbol) || [], now);
     hist.push({ price, ts: now });
-    if (hist.length > 64) hist.shift();
+    if (hist.length > HISTORY_CAP) hist = hist.slice(-HISTORY_CAP);
     state.history.set(symbol, hist);
 
     // Need at least 12 prices before first decision
@@ -495,6 +538,10 @@ async function pollCycle(cfg) {
       console.error(`[${nowIso()}] ${symbol} order refused: ${err.message}`);
     }
   }
+
+  // Persist price history every cycle (atomic write in saveState), so a
+  // SIGTERM mid-window loses at most the current cycle's prices.
+  await saveState(statePath, state);
 }
 
 // ── Entry point ─────────────────────────────────────────────────────────
